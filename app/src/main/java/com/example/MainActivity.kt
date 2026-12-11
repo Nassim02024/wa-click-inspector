@@ -1,6 +1,6 @@
 package com.example
 
-import android.content.Intent
+import android.app.Activity
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,6 +10,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -85,47 +87,64 @@ fun WhatsAppInspectorScreen() {
   val isServiceBound by AccessibilityLogStore.serviceConnected.collectAsState()
   val logs by AccessibilityLogStore.logs.collectAsState()
   val lastSystemEvent by AccessibilityLogStore.lastSystemEvent.collectAsState()
+  val savedRecord by SavedPdfRepository.savedRecord.collectAsState()
   var pendingSafTarget by remember { mutableStateOf<CapturedClickLog?>(null) }
 
   val openPdfLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
       val target = pendingSafTarget
       pendingSafTarget = null
-      if (uri != null && target != null) {
+      val dataIntent = result.data
+      val uri = if (result.resultCode == Activity.RESULT_OK) dataIntent?.data else null
+      if (uri != null && dataIntent != null) {
+        val returnedFlags = dataIntent.flags
         scope.launch {
-          val verification =
+          val saved =
             withContext(Dispatchers.IO) {
-              try {
-                context.contentResolver.takePersistableUriPermission(
-                  uri,
-                  Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-              } catch (_: SecurityException) {
-                // Provider may only grant temporary read permission for this session.
-              }
-              PdfStorageLocator.verifyDocumentUri(
+              SavedPdfManager.persistAndSaveSelection(
                 context = context,
                 uri = uri,
-                log = target,
-                source = StorageSource.SAF_PICKER,
+                returnedFlags = returnedFlags,
               )
             }
-          AccessibilityLogStore.updateStorageVerification(
-            logId = target.id,
-            verification = verification,
-            context = context,
-          )
-          snackbarHostState.showSnackbar(verification.diagnosticMessage)
+
+          if (target != null) {
+            val verification =
+              withContext(Dispatchers.IO) {
+                PdfStorageLocator.verifyDocumentUri(
+                  context = context,
+                  uri = uri,
+                  log = target,
+                  source = StorageSource.SAF_PICKER,
+                )
+              }
+            AccessibilityLogStore.updateStorageVerification(
+              logId = target.id,
+              verification = verification,
+              context = context,
+            )
+            snackbarHostState.showSnackbar(verification.diagnosticMessage)
+          } else {
+            val persistMsg =
+              if (saved.takePersistableSucceeded) {
+                "Saved URI & persisted read permission. Restart app and tap Test Saved File Access."
+              } else {
+                "Saved URI, but persistable permission failed: ${saved.takePersistableError}"
+              }
+            snackbarHostState.showSnackbar(persistMsg)
+          }
         }
       }
     }
 
   DisposableEffect(lifecycleOwner, context) {
     AccessibilityLogStore.init(context)
+    SavedPdfRepository.init(context)
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
         isEnabledInSettings = AccessibilityStatusHelper.isServiceEnabled(context)
         AccessibilityLogStore.reloadFromDisk(context)
+        SavedPdfRepository.reload(context)
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -160,6 +179,49 @@ fun WhatsAppInspectorScreen() {
           onRefreshStatus = {
             isEnabledInSettings = AccessibilityStatusHelper.isServiceEnabled(context)
           },
+        )
+      }
+
+      item {
+        SavedPdfPersistenceCard(
+          savedRecord = savedRecord,
+          onSelectPdfViaSaf = {
+            pendingSafTarget = null
+            openPdfLauncher.launch(SavedPdfManager.buildOpenPdfDocumentIntent())
+          },
+          onTestSavedAccess = { record ->
+            scope.launch {
+              val res =
+                withContext(Dispatchers.IO) {
+                  SavedPdfManager.testSavedFileAccess(context, record)
+                }
+              val msg =
+                when {
+                  !res.readSucceeded -> "Saved file read failed: ${res.readError}"
+                  !res.hasPdfSignature -> "Read succeeded, but %PDF- header failed."
+                  res.testedInNewAppSession && res.inPersistedUriPermissionsNow ->
+                    "Persistent access & %PDF- verified after app restart!"
+                  else -> "File readable in same session. Close & reopen app to confirm persistence."
+                }
+              snackbarHostState.showSnackbar(msg)
+            }
+          },
+          onCopyToCache = { record ->
+            scope.launch {
+              val res =
+                withContext(Dispatchers.IO) {
+                  SavedPdfManager.copyVerifiedPdfToCache(context, record)
+                }
+              val msg =
+                if (res.copySucceeded) {
+                  "Copied verified PDF to cache: ${res.cachedFileName}"
+                } else {
+                  "Copy failed: ${res.copyError}"
+                }
+              snackbarHostState.showSnackbar(msg)
+            }
+          },
+          onClearSaved = { SavedPdfRepository.clear(context) },
         )
       }
 
@@ -210,7 +272,7 @@ fun WhatsAppInspectorScreen() {
             entry = entry,
             onPickWithSaf = { target ->
               pendingSafTarget = target
-              openPdfLauncher.launch(arrayOf("application/pdf"))
+              openPdfLauncher.launch(SavedPdfManager.buildOpenPdfDocumentIntent())
             },
             onRetryMediaStore = { target ->
               scope.launch {
@@ -223,6 +285,154 @@ fun WhatsAppInspectorScreen() {
               }
             },
           )
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SavedPdfPersistenceCard(
+  savedRecord: SavedPdfRecord?,
+  onSelectPdfViaSaf: () -> Unit,
+  onTestSavedAccess: (SavedPdfRecord) -> Unit,
+  onCopyToCache: (SavedPdfRecord) -> Unit,
+  onClearSaved: () -> Unit,
+) {
+  Card(
+    modifier = Modifier.fillMaxWidth(),
+    colors =
+      CardDefaults.cardColors(
+        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+      ),
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Saved PDF Persistence Test (SAF)",
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.Bold,
+        )
+        if (savedRecord != null) {
+          TextButton(onClick = onClearSaved) {
+            Text("Clear")
+          }
+        }
+      }
+
+      if (savedRecord == null) {
+        Text(
+          text =
+            "Select a PDF using ACTION_OPEN_DOCUMENT to test takePersistableUriPermission, reopening after app restart, and copying to private app cache.",
+          style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Button(onClick = onSelectPdfViaSaf) {
+          Text("Select & Save PDF (SAF)")
+        }
+      } else {
+        val isNewSession = SavedPdfRepository.isNewAppSessionSinceSave(savedRecord)
+        val lastTest = savedRecord.lastTestResult
+
+        LogFieldRow("Saved name", savedRecord.displayName ?: "<null>")
+        LogFieldRow("Saved size", PdfStorageLocator.formatBytesHuman(savedRecord.sizeBytes))
+        LogFieldRow("Saved URI", savedRecord.uriString)
+        LogFieldRow(
+          "Persistable flag",
+          if (savedRecord.persistableFlagOffered) "Allowed in Intent flags" else "NOT offered in Intent flags",
+        )
+        LogFieldRow(
+          "takePersistable",
+          if (savedRecord.takePersistableSucceeded) {
+            "Succeeded (in persisted list=${savedRecord.inPersistedUriPermissionsAtSave})"
+          } else {
+            "FAILED: ${savedRecord.takePersistableError ?: "Unknown error"}"
+          },
+        )
+        LogFieldRow(
+          "App session",
+          if (isNewSession) {
+            "New app process since selection (ready for restart test)"
+          } else {
+            "Same session as selection — close & reopen app before claiming persistence"
+          },
+        )
+
+        if (lastTest != null) {
+          HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+          val persistenceVerdict =
+            when {
+              !lastTest.readSucceeded ->
+                "FAILED (${lastTest.readError ?: "Cannot read saved URI"})"
+              !lastTest.hasPdfSignature ->
+                "READABLE BUT NOT %PDF- (${lastTest.firstFiveBytesHex ?: "<empty>"})"
+              lastTest.testedInNewAppSession && lastTest.inPersistedUriPermissionsNow ->
+                "VERIFIED AFTER APP RESTART (persisted + readable + %PDF-)"
+              lastTest.testedInNewAppSession ->
+                "READABLE AFTER RESTART, but URI missing from persistedUriPermissions"
+              else ->
+                "READABLE IN SAME SESSION ONLY (restart app & re-test to confirm persistence)"
+            }
+
+          LogFieldRow("Persistent access", persistenceVerdict)
+          LogFieldRow(
+            "Persisted list now",
+            if (lastTest.inPersistedUriPermissionsNow) "YES" else "NO",
+          )
+          LogFieldRow(
+            "Reopen & read",
+            if (lastTest.readSucceeded) {
+              "SUCCEEDED (${lastTest.uriDisplayName ?: "<null>"}, ${PdfStorageLocator.formatBytesHuman(lastTest.uriSizeBytes)})"
+            } else {
+              "FAILED: ${lastTest.readError ?: "Unknown"}"
+            },
+          )
+          LogFieldRow(
+            "%PDF- signature",
+            if (lastTest.readSucceeded) {
+              "${if (lastTest.hasPdfSignature) "VALID" else "INVALID"} (${lastTest.firstFiveBytesHex ?: "<none>"})"
+            } else {
+              "Not checked (read failed)"
+            },
+          )
+
+          if (lastTest.copyAttempted) {
+            LogFieldRow(
+              "Copy to cache",
+              if (lastTest.copySucceeded) {
+                "SUCCEEDED (${PdfStorageLocator.formatBytesHuman(lastTest.cachedFileSizeBytes)}, %PDF- verified=${lastTest.cachedFileHasPdfSignature})"
+              } else {
+                "FAILED: ${lastTest.copyError ?: "Unknown"}"
+              },
+            )
+            if (lastTest.copySucceeded && lastTest.cachedFilePath != null) {
+              LogFieldRow("Cached path", lastTest.cachedFilePath)
+            }
+          }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Button(onClick = { onTestSavedAccess(savedRecord) }) {
+            Text("Test Saved File Access")
+          }
+          OutlinedButton(onClick = { onCopyToCache(savedRecord) }) {
+            Text("Copy PDF to App Cache")
+          }
+          OutlinedButton(onClick = onSelectPdfViaSaf) {
+            Text("Pick Another PDF (SAF)")
+          }
         }
       }
     }
@@ -337,7 +547,7 @@ private fun EnableInstructionsCard() {
         style = MaterialTheme.typography.bodyMedium,
       )
       Text(
-        text = "4. Click or long-press a PDF in WhatsApp / WhatsApp Business. MediaStore searches accessible shared files automatically; if Android 10 Scoped Storage hides the file, use \"Select PDF manually (SAF)\" on the event card.",
+        text = "4. To test persistent SAF access: select a PDF via SAF, force-close & reopen this app, then tap \"Test Saved File Access\" (without opening SAF again).",
         style = MaterialTheme.typography.bodyMedium,
       )
       Surface(
@@ -353,7 +563,7 @@ private fun EnableInstructionsCard() {
       }
       Text(
         text =
-          "Scope: No broad storage permission, Telegram sharing, or drag-and-drop. All URIs are verified by reading the %PDF- header.",
+          "Scope: No broad storage permission, automatic saved-URI matching, or drag-and-drop. Persistent access is only marked verified after an app restart.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
