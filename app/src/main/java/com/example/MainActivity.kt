@@ -1,10 +1,13 @@
 package com.example
 
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -51,7 +54,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.theme.MyApplicationTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,6 +85,40 @@ fun WhatsAppInspectorScreen() {
   val isServiceBound by AccessibilityLogStore.serviceConnected.collectAsState()
   val logs by AccessibilityLogStore.logs.collectAsState()
   val lastSystemEvent by AccessibilityLogStore.lastSystemEvent.collectAsState()
+  var pendingSafTarget by remember { mutableStateOf<CapturedClickLog?>(null) }
+
+  val openPdfLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      val target = pendingSafTarget
+      pendingSafTarget = null
+      if (uri != null && target != null) {
+        scope.launch {
+          val verification =
+            withContext(Dispatchers.IO) {
+              try {
+                context.contentResolver.takePersistableUriPermission(
+                  uri,
+                  Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+              } catch (_: SecurityException) {
+                // Provider may only grant temporary read permission for this session.
+              }
+              PdfStorageLocator.verifyDocumentUri(
+                context = context,
+                uri = uri,
+                log = target,
+                source = StorageSource.SAF_PICKER,
+              )
+            }
+          AccessibilityLogStore.updateStorageVerification(
+            logId = target.id,
+            verification = verification,
+            context = context,
+          )
+          snackbarHostState.showSnackbar(verification.diagnosticMessage)
+        }
+      }
+    }
 
   DisposableEffect(lifecycleOwner, context) {
     AccessibilityLogStore.init(context)
@@ -167,7 +206,23 @@ fun WhatsAppInspectorScreen() {
         }
       } else {
         items(items = logs, key = { "${it.timestampMs}_${it.id}" }) { entry ->
-          CapturedLogCard(entry = entry)
+          CapturedLogCard(
+            entry = entry,
+            onPickWithSaf = { target ->
+              pendingSafTarget = target
+              openPdfLauncher.launch(arrayOf("application/pdf"))
+            },
+            onRetryMediaStore = { target ->
+              scope.launch {
+                val result =
+                  withContext(Dispatchers.IO) {
+                    PdfStorageLocator.locateInMediaStore(context, target)
+                  }
+                AccessibilityLogStore.updateStorageVerification(target.id, result, context)
+                snackbarHostState.showSnackbar(result.diagnosticMessage)
+              }
+            },
+          )
         }
       }
     }
@@ -282,7 +337,7 @@ private fun EnableInstructionsCard() {
         style = MaterialTheme.typography.bodyMedium,
       )
       Text(
-        text = "4. Open WhatsApp or WhatsApp Business and click or long-press a PDF message, then return here or run:",
+        text = "4. Click or long-press a PDF in WhatsApp / WhatsApp Business. MediaStore searches accessible shared files automatically; if Android 10 Scoped Storage hides the file, use \"Select PDF manually (SAF)\" on the event card.",
         style = MaterialTheme.typography.bodyMedium,
       )
       Surface(
@@ -298,13 +353,7 @@ private fun EnableInstructionsCard() {
       }
       Text(
         text =
-          "MIUI note: If MIUI stops the service in the background, set Battery saver to \"No restrictions\" for WA Click Inspector.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      Text(
-        text =
-          "Scope: Only events containing a .pdf filename are logged (source node, parent chain, and child nodes up to depth 5). Unrelated messages and PII are ignored.",
+          "Scope: No broad storage permission, Telegram sharing, or drag-and-drop. All URIs are verified by reading the %PDF- header.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -335,7 +384,11 @@ private fun EmptyLogsCard() {
 }
 
 @Composable
-private fun CapturedLogCard(entry: CapturedClickLog) {
+private fun CapturedLogCard(
+  entry: CapturedClickLog,
+  onPickWithSaf: (CapturedClickLog) -> Unit,
+  onRetryMediaStore: (CapturedClickLog) -> Unit,
+) {
   Card(modifier = Modifier.fillMaxWidth()) {
     Column(
       modifier = Modifier.padding(12.dp),
@@ -361,15 +414,18 @@ private fun CapturedLogCard(entry: CapturedClickLog) {
       HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
 
       LogFieldRow("Package name", entry.packageName)
-      LogFieldRow("PDF match", entry.detectedPdfName)
+      LogFieldRow("PDF filename", entry.detectedPdfName)
+      LogFieldRow("Detected size", entry.detectedSizeText ?: "<not exposed>")
       LogFieldRow(
         "Event text list",
         if (entry.eventTextList.isEmpty()) "<empty>" else entry.eventTextList.joinToString(" | "),
       )
       LogFieldRow("parcelableData", entry.parcelableDataClassName ?: "<null>")
-      LogFieldRow(
-        "Accessible URI",
-        entry.accessibleUriFound ?: "None exposed in event or inspected nodes",
+
+      StorageVerificationBox(
+        entry = entry,
+        onPickWithSaf = { onPickWithSaf(entry) },
+        onRetryMediaStore = { onRetryMediaStore(entry) },
       )
 
       if (entry.sourceNode != null) {
@@ -390,6 +446,94 @@ private fun CapturedLogCard(entry: CapturedClickLog) {
           title = "Nearby Child Nodes (${entry.childNodes.size}, max depth ${AccessibilityNodeInspector.MAX_TRAVERSAL_DEPTH})",
           nodes = entry.childNodes,
         )
+      }
+    }
+  }
+}
+
+@Composable
+private fun StorageVerificationBox(
+  entry: CapturedClickLog,
+  onPickWithSaf: () -> Unit,
+  onRetryMediaStore: () -> Unit,
+) {
+  val verification = entry.storageVerification
+  val isVerified =
+    verification?.status == StorageMatchStatus.VERIFIED_MATCH ||
+      verification?.status == StorageMatchStatus.VERIFIED_NAME_AND_SIGNATURE_SIZE_UNKNOWN
+
+  val boxColor =
+    when {
+      isVerified -> MaterialTheme.colorScheme.secondaryContainer
+      verification?.status == StorageMatchStatus.SEARCHING_MEDIASTORE ->
+        MaterialTheme.colorScheme.surfaceVariant
+      else -> MaterialTheme.colorScheme.tertiaryContainer
+    }
+
+  Surface(
+    color = boxColor,
+    shape = MaterialTheme.shapes.small,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.padding(10.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      Text(
+        text = "Storage & PDF Verification",
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.Bold,
+      )
+
+      if (verification == null) {
+        Text(
+          text = "No storage search recorded yet.",
+          style = MaterialTheme.typography.bodySmall,
+        )
+      } else {
+        LogFieldRow("Result", "${verification.status} (${verification.source})")
+        LogFieldRow(
+          "URI available",
+          if (verification.uriAvailable) "YES" else "NO",
+        )
+        LogFieldRow("Content URI", verification.matchedUri ?: "<none>")
+        LogFieldRow("URI filename", verification.uriDisplayName ?: "<null>")
+        LogFieldRow(
+          "URI file size",
+          PdfStorageLocator.formatBytesHuman(verification.uriSizeBytes),
+        )
+        LogFieldRow(
+          "Name match",
+          verification.filenameMatches?.toString() ?: "<not checked>",
+        )
+        LogFieldRow(
+          "Size match",
+          verification.sizeMatches?.toString() ?: "<unavailable>",
+        )
+        LogFieldRow(
+          "%PDF- check",
+          if (verification.uriReadable) {
+            "${if (verification.hasPdfSignature) "VALID %PDF-" else "INVALID"} (${verification.firstFiveBytesHex ?: "<none>"})"
+          } else {
+            "Not readable"
+          },
+        )
+        if (verification.diagnosticMessage.isNotBlank()) {
+          Text(
+            text = verification.diagnosticMessage,
+            style = MaterialTheme.typography.bodySmall,
+          )
+        }
+      }
+
+      Spacer(modifier = Modifier.height(2.dp))
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(onClick = onPickWithSaf) {
+          Text("Select PDF manually (SAF)")
+        }
+        OutlinedButton(onClick = onRetryMediaStore) {
+          Text("Retry MediaStore")
+        }
       }
     }
   }
@@ -471,6 +615,7 @@ fun WhatsAppInspectorPreview() {
           eventTypeLabel = "TYPE_VIEW_CLICKED",
           packageName = "com.whatsapp.w4b",
           detectedPdfName = "Tous_les_series_en-US.pdf",
+          detectedSizeText = "2.2 MB",
           eventTextList = listOf("Tous_les_series_en-US.pdf, 8 pages, 2.2 MB, PDF."),
           parcelableDataClassName = null,
           accessibleUriFound = null,
@@ -488,7 +633,24 @@ fun WhatsAppInspectorPreview() {
             ),
           parentChain = emptyList(),
           childNodes = emptyList(),
-        )
+          storageVerification =
+            StorageVerificationResult(
+              status = StorageMatchStatus.NOT_FOUND_IN_MEDIASTORE,
+              source = StorageSource.NONE,
+              matchedUri = null,
+              uriAvailable = false,
+              uriDisplayName = null,
+              uriSizeBytes = null,
+              filenameMatches = null,
+              sizeMatches = null,
+              uriReadable = false,
+              hasPdfSignature = false,
+              firstFiveBytesHex = null,
+              diagnosticMessage = "No accessible matching PDF returned by MediaStore. Use SAF.",
+            ),
+        ),
+      onPickWithSaf = {},
+      onRetryMediaStore = {},
     )
   }
 }

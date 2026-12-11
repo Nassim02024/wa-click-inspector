@@ -10,7 +10,7 @@ import org.json.JSONObject
 
 object AccessibilityLogStore {
   private const val MAX_ENTRIES = 50
-  private const val PREFS_NAME = "wa_click_inspector_logs_v2"
+  private const val PREFS_NAME = "wa_click_inspector_logs_v3"
   private const val KEY_LOGS_JSON = "logs_json"
   private const val KEY_LAST_SYSTEM_EVENT = "last_system_event"
 
@@ -74,6 +74,25 @@ object AccessibilityLogStore {
     }
   }
 
+  fun updateStorageVerification(
+    logId: Long,
+    verification: StorageVerificationResult,
+    context: Context? = null,
+  ) {
+    if (context != null) init(context)
+    var updatedList: List<CapturedClickLog> = emptyList()
+    _logs.update { current ->
+      updatedList =
+        current.map { item ->
+          if (item.id == logId) item.copy(storageVerification = verification) else item
+        }
+      updatedList
+    }
+    if (context != null) {
+      persistLogs(context.applicationContext, updatedList)
+    }
+  }
+
   fun reloadFromDisk(context: Context) {
     synchronized(lock) {
       val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -117,12 +136,17 @@ object AccessibilityLogStore {
             put("eventTypeLabel", item.eventTypeLabel)
             put("packageName", item.packageName)
             put("detectedPdfName", item.detectedPdfName)
+            put("detectedSizeText", item.detectedSizeText ?: JSONObject.NULL)
             put("eventTextList", JSONArray(item.eventTextList))
             put("parcelableDataClassName", item.parcelableDataClassName ?: JSONObject.NULL)
             put("accessibleUriFound", item.accessibleUriFound ?: JSONObject.NULL)
             put("sourceNode", item.sourceNode?.let(::encodeNode) ?: JSONObject.NULL)
             put("parentChain", JSONArray().apply { item.parentChain.forEach { put(encodeNode(it)) } })
             put("childNodes", JSONArray().apply { item.childNodes.forEach { put(encodeNode(it)) } })
+            put(
+              "storageVerification",
+              item.storageVerification?.let(::encodeVerification) ?: JSONObject.NULL,
+            )
           }
         array.put(obj)
       }
@@ -132,6 +156,49 @@ object AccessibilityLogStore {
         .putString(KEY_LOGS_JSON, array.toString())
         .apply()
     }
+  }
+
+  private fun encodeVerification(v: StorageVerificationResult): JSONObject =
+    JSONObject().apply {
+      put("status", v.status.name)
+      put("source", v.source.name)
+      put("matchedUri", v.matchedUri ?: JSONObject.NULL)
+      put("uriAvailable", v.uriAvailable)
+      put("uriDisplayName", v.uriDisplayName ?: JSONObject.NULL)
+      put("uriSizeBytes", v.uriSizeBytes ?: JSONObject.NULL)
+      put("filenameMatches", v.filenameMatches ?: JSONObject.NULL)
+      put("sizeMatches", v.sizeMatches ?: JSONObject.NULL)
+      put("uriReadable", v.uriReadable)
+      put("hasPdfSignature", v.hasPdfSignature)
+      put("firstFiveBytesHex", v.firstFiveBytesHex ?: JSONObject.NULL)
+      put("diagnosticMessage", v.diagnosticMessage)
+    }
+
+  private fun decodeVerification(obj: JSONObject?): StorageVerificationResult? {
+    if (obj == null) return null
+    val statusName = obj.optString("status", StorageMatchStatus.NOT_FOUND_IN_MEDIASTORE.name)
+    val sourceName = obj.optString("source", StorageSource.NONE.name)
+    val status =
+      runCatching { StorageMatchStatus.valueOf(statusName) }
+        .getOrDefault(StorageMatchStatus.NOT_FOUND_IN_MEDIASTORE)
+    val source =
+      runCatching { StorageSource.valueOf(sourceName) }.getOrDefault(StorageSource.NONE)
+
+    return StorageVerificationResult(
+      status = status,
+      source = source,
+      matchedUri = obj.optNullableString("matchedUri"),
+      uriAvailable = obj.optBoolean("uriAvailable", false),
+      uriDisplayName = obj.optNullableString("uriDisplayName"),
+      uriSizeBytes = if (obj.isNull("uriSizeBytes")) null else obj.optLong("uriSizeBytes"),
+      filenameMatches =
+        if (obj.isNull("filenameMatches")) null else obj.optBoolean("filenameMatches"),
+      sizeMatches = if (obj.isNull("sizeMatches")) null else obj.optBoolean("sizeMatches"),
+      uriReadable = obj.optBoolean("uriReadable", false),
+      hasPdfSignature = obj.optBoolean("hasPdfSignature", false),
+      firstFiveBytesHex = obj.optNullableString("firstFiveBytesHex"),
+      diagnosticMessage = obj.optString("diagnosticMessage", ""),
+    )
   }
 
   private fun encodeNode(node: InspectedNodeInfo): JSONObject =
@@ -162,12 +229,14 @@ object AccessibilityLogStore {
               eventTypeLabel = obj.optString("eventTypeLabel", ""),
               packageName = obj.optString("packageName", ""),
               detectedPdfName = obj.optString("detectedPdfName", ""),
+              detectedSizeText = obj.optNullableString("detectedSizeText"),
               eventTextList = obj.optStringList("eventTextList"),
               parcelableDataClassName = obj.optNullableString("parcelableDataClassName"),
               accessibleUriFound = obj.optNullableString("accessibleUriFound"),
               sourceNode = obj.optJSONObject("sourceNode")?.let(::decodeNode),
               parentChain = decodeNodeList(obj.optJSONArray("parentChain")),
               childNodes = decodeNodeList(obj.optJSONArray("childNodes")),
+              storageVerification = decodeVerification(obj.optJSONObject("storageVerification")),
             )
           )
         }

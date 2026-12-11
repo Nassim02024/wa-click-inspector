@@ -30,12 +30,14 @@ data class CapturedClickLog(
   val eventTypeLabel: String,
   val packageName: String,
   val detectedPdfName: String,
+  val detectedSizeText: String?,
   val eventTextList: List<String>,
   val parcelableDataClassName: String?,
   val accessibleUriFound: String?,
   val sourceNode: InspectedNodeInfo?,
   val parentChain: List<InspectedNodeInfo>,
   val childNodes: List<InspectedNodeInfo>,
+  val storageVerification: StorageVerificationResult? = null,
 )
 
 object AccessibilityNodeInspector {
@@ -111,7 +113,7 @@ object AccessibilityNodeInspector {
             extractPdfFilename(child.text) ?: extractPdfFilename(child.contentDescription)
           }
 
-      // Requirement 2 & 5: Only inspect and log events containing a PDF filename;
+      // Only inspect and log events containing a PDF filename;
       // ignore unrelated chat messages, phone numbers, or personal UI clicks.
       if (detectedPdfName == null) {
         return null
@@ -119,6 +121,16 @@ object AccessibilityNodeInspector {
 
       val sourceNode = source?.let { extractNodeInfo(it, role = "SOURCE", depth = 0) }
       val parentChain = if (source != null) collectParentChain(source) else emptyList()
+
+      val sizeCandidates =
+        eventTextList +
+          listOfNotNull(
+            eventContentDesc,
+            sourceNode?.text,
+            sourceNode?.contentDescription,
+          ) +
+          childNodes.flatMap { listOfNotNull(it.text, it.contentDescription) }
+      val detectedSizeText = PdfStorageLocator.extractSizeText(sizeCandidates)
 
       CapturedClickLog(
         id = idGenerator.incrementAndGet(),
@@ -128,12 +140,28 @@ object AccessibilityNodeInspector {
         eventTypeLabel = eventTypeToLabel(event.eventType),
         packageName = source?.packageName?.toString() ?: eventPackage,
         detectedPdfName = detectedPdfName,
+        detectedSizeText = detectedSizeText,
         eventTextList = eventTextList,
         parcelableDataClassName = parcelableDataClassName,
         accessibleUriFound = accessibleUriFound,
         sourceNode = sourceNode,
         parentChain = parentChain,
         childNodes = childNodes,
+        storageVerification =
+          StorageVerificationResult(
+            status = StorageMatchStatus.SEARCHING_MEDIASTORE,
+            source = StorageSource.NONE,
+            matchedUri = null,
+            uriAvailable = false,
+            uriDisplayName = null,
+            uriSizeBytes = null,
+            filenameMatches = null,
+            sizeMatches = null,
+            uriReadable = false,
+            hasPdfSignature = false,
+            firstFiveBytesHex = null,
+            diagnosticMessage = "Searching accessible MediaStore entries...",
+          ),
       )
     } finally {
       safeRecycle(source)
@@ -154,7 +182,6 @@ object AccessibilityNodeInspector {
         cls.contains("RecyclerView", ignoreCase = true) ||
           cls.contains("ListView", ignoreCase = true)
 
-      // Stop climbing at the chat list container so we never reach unrelated toolbar/contact headers.
       val next = if (!isScrollContainer && depth < MAX_TRAVERSAL_DEPTH) current.parent else null
       safeRecycle(current)
       current = next
@@ -279,13 +306,28 @@ object AccessibilityNodeInspector {
     sb.appendLine("Event type            : ${entry.eventTypeLabel} (${entry.eventType})")
     sb.appendLine("Package name          : ${entry.packageName}")
     sb.appendLine("Detected PDF filename : ${entry.detectedPdfName}")
+    sb.appendLine("Detected PDF size     : ${entry.detectedSizeText ?: "<not exposed>"}")
     sb.appendLine(
       "Event text list       : ${if (entry.eventTextList.isEmpty()) "<empty>" else entry.eventTextList.joinToString(" | ")}",
     )
     sb.appendLine("parcelableData class  : ${entry.parcelableDataClassName ?: "<null>"}")
     sb.appendLine(
-      "Accessible URI        : ${entry.accessibleUriFound ?: "None exposed in event or inspected nodes"}",
+      "Event URI             : ${entry.accessibleUriFound ?: "None exposed in event"}",
     )
+
+    val verification = entry.storageVerification
+    if (verification != null) {
+      sb.appendLine("--- STORAGE LOCATOR & PDF VERIFICATION ---")
+      sb.appendLine("Status                : ${verification.status} (via ${verification.source})")
+      sb.appendLine("URI available         : ${verification.uriAvailable}")
+      sb.appendLine("Content URI           : ${verification.matchedUri ?: "<none>"}")
+      sb.appendLine("URI display name      : ${verification.uriDisplayName ?: "<null>"}")
+      sb.appendLine("URI byte size         : ${PdfStorageLocator.formatBytesHuman(verification.uriSizeBytes)}")
+      sb.appendLine("Filename matches      : ${verification.filenameMatches?.toString() ?: "<unknown>"}")
+      sb.appendLine("Size matches          : ${verification.sizeMatches?.toString() ?: "<unknown>"}")
+      sb.appendLine("First 5 bytes (%PDF-) : ${verification.firstFiveBytesHex ?: "<not read>"} (valid=${verification.hasPdfSignature})")
+      sb.appendLine("Notes                 : ${verification.diagnosticMessage}")
+    }
 
     if (entry.sourceNode != null) {
       sb.appendLine("--- SOURCE NODE ---")

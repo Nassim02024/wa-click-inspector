@@ -5,6 +5,11 @@ import android.accessibilityservice.AccessibilityServiceInfo
 import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class WhatsAppClickLoggerService : AccessibilityService() {
 
@@ -12,8 +17,13 @@ class WhatsAppClickLoggerService : AccessibilityService() {
     const val TAG = "WhatsAppClickLogger"
   }
 
+  private var serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
   override fun onServiceConnected() {
     super.onServiceConnected()
+    serviceScope.cancel()
+    serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     // Reinforce XML configuration defensively for OEM Android 10 devices (e.g., Xiaomi MIUI).
     val info =
       serviceInfo?.apply {
@@ -58,8 +68,18 @@ class WhatsAppClickLoggerService : AccessibilityService() {
           "event.source was null for PDF click (${captured.detectedPdfName}) in ${captured.packageName}."
         )
       }
-      Log.d(TAG, "\n${AccessibilityNodeInspector.formatLogBlock(captured)}")
       AccessibilityLogStore.addLog(captured, applicationContext)
+
+      serviceScope.launch {
+        val verification = PdfStorageLocator.locateInMediaStore(applicationContext, captured)
+        AccessibilityLogStore.updateStorageVerification(
+          logId = captured.id,
+          verification = verification,
+          context = applicationContext,
+        )
+        val updatedEntry = captured.copy(storageVerification = verification)
+        Log.d(TAG, "\n${AccessibilityNodeInspector.formatLogBlock(updatedEntry)}")
+      }
     } catch (e: Exception) {
       Log.e(TAG, "Failed to inspect AccessibilityNodeInfo for WhatsApp PDF event", e)
     }
@@ -72,6 +92,7 @@ class WhatsAppClickLoggerService : AccessibilityService() {
 
   override fun onDestroy() {
     Log.i(TAG, "AccessibilityService destroyed")
+    serviceScope.cancel()
     AccessibilityLogStore.setServiceConnected(false, "Service stopped / destroyed", applicationContext)
     super.onDestroy()
   }
