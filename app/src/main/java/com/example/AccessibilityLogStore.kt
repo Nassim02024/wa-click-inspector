@@ -9,8 +9,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object AccessibilityLogStore {
-  private const val MAX_ENTRIES = 100
-  private const val PREFS_NAME = "wa_click_inspector_logs"
+  private const val MAX_ENTRIES = 50
+  private const val PREFS_NAME = "wa_click_inspector_logs_v2"
   private const val KEY_LOGS_JSON = "logs_json"
   private const val KEY_LAST_SYSTEM_EVENT = "last_system_event"
 
@@ -100,7 +100,7 @@ object AccessibilityLogStore {
 
   fun formatAllLogs(): String {
     val current = _logs.value
-    if (current.isEmpty()) return "No WhatsApp click events recorded yet."
+    if (current.isEmpty()) return "No WhatsApp PDF click events recorded yet."
     return current.joinToString("\n\n") { AccessibilityNodeInspector.formatLogBlock(it) }
   }
 
@@ -116,20 +116,13 @@ object AccessibilityLogStore {
             put("eventType", item.eventType)
             put("eventTypeLabel", item.eventTypeLabel)
             put("packageName", item.packageName)
-            put("sourceAvailable", item.sourceAvailable)
-            put("nodeText", item.nodeText ?: JSONObject.NULL)
-            put("contentDescription", item.contentDescription ?: JSONObject.NULL)
-            put("className", item.className ?: JSONObject.NULL)
-            put("viewIdResourceName", item.viewIdResourceName ?: JSONObject.NULL)
-            put("isClickable", item.isClickable ?: JSONObject.NULL)
-            put("isLongClickable", item.isLongClickable ?: JSONObject.NULL)
-            put("eventTextFallback", item.eventTextFallback ?: JSONObject.NULL)
-            put(
-              "eventContentDescriptionFallback",
-              item.eventContentDescriptionFallback ?: JSONObject.NULL,
-            )
-            put("eventClassNameFallback", item.eventClassNameFallback ?: JSONObject.NULL)
-            put("childTexts", JSONArray(item.childTexts))
+            put("detectedPdfName", item.detectedPdfName)
+            put("eventTextList", JSONArray(item.eventTextList))
+            put("parcelableDataClassName", item.parcelableDataClassName ?: JSONObject.NULL)
+            put("accessibleUriFound", item.accessibleUriFound ?: JSONObject.NULL)
+            put("sourceNode", item.sourceNode?.let(::encodeNode) ?: JSONObject.NULL)
+            put("parentChain", JSONArray().apply { item.parentChain.forEach { put(encodeNode(it)) } })
+            put("childNodes", JSONArray().apply { item.childNodes.forEach { put(encodeNode(it)) } })
           }
         array.put(obj)
       }
@@ -141,23 +134,25 @@ object AccessibilityLogStore {
     }
   }
 
+  private fun encodeNode(node: InspectedNodeInfo): JSONObject =
+    JSONObject().apply {
+      put("role", node.role)
+      put("depth", node.depth)
+      put("className", node.className ?: JSONObject.NULL)
+      put("text", node.text ?: JSONObject.NULL)
+      put("contentDescription", node.contentDescription ?: JSONObject.NULL)
+      put("viewIdResourceName", node.viewIdResourceName ?: JSONObject.NULL)
+      put("isClickable", node.isClickable)
+      put("actions", JSONArray(node.actions))
+      put("boundsInScreen", node.boundsInScreen)
+    }
+
   private fun decodeLogs(raw: String): List<CapturedClickLog> {
     return try {
       val array = JSONArray(raw)
       buildList(array.length()) {
         for (i in 0 until array.length()) {
           val obj = array.optJSONObject(i) ?: continue
-          val childrenArr = obj.optJSONArray("childTexts")
-          val children =
-            if (childrenArr != null) {
-              buildList(childrenArr.length()) {
-                for (j in 0 until childrenArr.length()) {
-                  childrenArr.optString(j)?.takeIf { it.isNotEmpty() }?.let(::add)
-                }
-              }
-            } else {
-              emptyList()
-            }
           add(
             CapturedClickLog(
               id = obj.optLong("id", System.nanoTime()),
@@ -166,25 +161,50 @@ object AccessibilityLogStore {
               eventType = obj.optInt("eventType", 0),
               eventTypeLabel = obj.optString("eventTypeLabel", ""),
               packageName = obj.optString("packageName", ""),
-              sourceAvailable = obj.optBoolean("sourceAvailable", false),
-              nodeText = obj.optNullableString("nodeText"),
-              contentDescription = obj.optNullableString("contentDescription"),
-              className = obj.optNullableString("className"),
-              viewIdResourceName = obj.optNullableString("viewIdResourceName"),
-              isClickable = if (obj.isNull("isClickable")) null else obj.optBoolean("isClickable"),
-              isLongClickable =
-                if (obj.isNull("isLongClickable")) null else obj.optBoolean("isLongClickable"),
-              eventTextFallback = obj.optNullableString("eventTextFallback"),
-              eventContentDescriptionFallback =
-                obj.optNullableString("eventContentDescriptionFallback"),
-              eventClassNameFallback = obj.optNullableString("eventClassNameFallback"),
-              childTexts = children,
+              detectedPdfName = obj.optString("detectedPdfName", ""),
+              eventTextList = obj.optStringList("eventTextList"),
+              parcelableDataClassName = obj.optNullableString("parcelableDataClassName"),
+              accessibleUriFound = obj.optNullableString("accessibleUriFound"),
+              sourceNode = obj.optJSONObject("sourceNode")?.let(::decodeNode),
+              parentChain = decodeNodeList(obj.optJSONArray("parentChain")),
+              childNodes = decodeNodeList(obj.optJSONArray("childNodes")),
             )
           )
         }
       }
     } catch (_: Exception) {
       emptyList()
+    }
+  }
+
+  private fun decodeNodeList(array: JSONArray?): List<InspectedNodeInfo> {
+    if (array == null) return emptyList()
+    return buildList(array.length()) {
+      for (i in 0 until array.length()) {
+        array.optJSONObject(i)?.let { add(decodeNode(it)) }
+      }
+    }
+  }
+
+  private fun decodeNode(obj: JSONObject): InspectedNodeInfo =
+    InspectedNodeInfo(
+      role = obj.optString("role", ""),
+      depth = obj.optInt("depth", 0),
+      className = obj.optNullableString("className"),
+      text = obj.optNullableString("text"),
+      contentDescription = obj.optNullableString("contentDescription"),
+      viewIdResourceName = obj.optNullableString("viewIdResourceName"),
+      isClickable = obj.optBoolean("isClickable", false),
+      actions = obj.optStringList("actions"),
+      boundsInScreen = obj.optString("boundsInScreen", ""),
+    )
+
+  private fun JSONObject.optStringList(key: String): List<String> {
+    val arr = optJSONArray(key) ?: return emptyList()
+    return buildList(arr.length()) {
+      for (i in 0 until arr.length()) {
+        arr.optString(i)?.takeIf { it.isNotEmpty() }?.let(::add)
+      }
     }
   }
 

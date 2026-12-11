@@ -36,7 +36,7 @@ class WhatsAppClickLoggerService : AccessibilityService() {
     Log.i(TAG, deviceInfo)
     Log.i(
       TAG,
-      "Listening strictly for TYPE_VIEW_CLICKED & TYPE_VIEW_LONG_CLICKED from ${AccessibilityNodeInspector.SUPPORTED_WHATSAPP_PACKAGES.joinToString()}"
+      "Listening strictly for PDF click/long-click events from ${AccessibilityNodeInspector.SUPPORTED_WHATSAPP_PACKAGES.joinToString()}"
     )
     AccessibilityLogStore.setServiceConnected(true, deviceInfo, applicationContext)
   }
@@ -50,17 +50,18 @@ class WhatsAppClickLoggerService : AccessibilityService() {
     }
 
     try {
+      // Returns null when the event does not contain a PDF filename (ignores unrelated messages/PII).
       val captured = AccessibilityNodeInspector.inspect(event) ?: return
-      if (!captured.sourceAvailable) {
+      if (captured.sourceNode == null) {
         Log.w(
           TAG,
-          "event.source was null for ${captured.eventTypeLabel} in ${captured.packageName}; logging event fallback metadata."
+          "event.source was null for PDF click (${captured.detectedPdfName}) in ${captured.packageName}."
         )
       }
       Log.d(TAG, "\n${AccessibilityNodeInspector.formatLogBlock(captured)}")
       AccessibilityLogStore.addLog(captured, applicationContext)
     } catch (e: Exception) {
-      Log.e(TAG, "Failed to inspect AccessibilityNodeInfo for WhatsApp event", e)
+      Log.e(TAG, "Failed to inspect AccessibilityNodeInfo for WhatsApp PDF event", e)
     }
   }
 

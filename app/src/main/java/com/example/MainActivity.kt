@@ -135,7 +135,7 @@ fun WhatsAppInspectorScreen() {
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = "Captured Events (${logs.size})",
+            text = "Captured PDF Events (${logs.size})",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
           )
@@ -304,7 +304,7 @@ private fun EnableInstructionsCard() {
       )
       Text(
         text =
-          "Scope: Logs UI AccessibilityNodeInfo metadata only. No overlays, file sharing, or PDF file/URI capture are implemented.",
+          "Scope: Only events containing a .pdf filename are logged (source node, parent chain, and child nodes up to depth 5). Unrelated messages and PII are ignored.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -320,13 +320,13 @@ private fun EmptyLogsCard() {
       verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       Text(
-        text = "No WhatsApp click events captured yet.",
+        text = "No WhatsApp PDF click events captured yet.",
         style = MaterialTheme.typography.bodyMedium,
         fontWeight = FontWeight.Medium,
       )
       Text(
         text =
-          "Only TYPE_VIEW_CLICKED and TYPE_VIEW_LONG_CLICKED events from com.whatsapp and com.whatsapp.w4b are recorded.",
+          "Only TYPE_VIEW_CLICKED and TYPE_VIEW_LONG_CLICKED events containing a .pdf filename from com.whatsapp or com.whatsapp.w4b are recorded.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
@@ -339,7 +339,7 @@ private fun CapturedLogCard(entry: CapturedClickLog) {
   Card(modifier = Modifier.fillMaxWidth()) {
     Column(
       modifier = Modifier.padding(12.dp),
-      verticalArrangement = Arrangement.spacedBy(4.dp),
+      verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -358,29 +358,78 @@ private fun CapturedLogCard(entry: CapturedClickLog) {
         )
       }
 
-      HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+      HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
 
-      LogFieldRow("Event type", "${entry.eventTypeLabel} (${entry.eventType})")
       LogFieldRow("Package name", entry.packageName)
+      LogFieldRow("PDF match", entry.detectedPdfName)
       LogFieldRow(
-        "Source node",
-        if (entry.sourceAvailable) "present" else "NULL (event.source was null)",
+        "Event text list",
+        if (entry.eventTextList.isEmpty()) "<empty>" else entry.eventTextList.joinToString(" | "),
       )
-      LogFieldRow("Node text", entry.nodeText ?: "<null>")
-      LogFieldRow("Content desc", entry.contentDescription ?: "<null>")
-      LogFieldRow("Class name", entry.className ?: "<null>")
-      LogFieldRow("View ID", entry.viewIdResourceName ?: "<null>")
-      LogFieldRow("Clickable", entry.isClickable?.toString() ?: "<unknown>")
+      LogFieldRow("parcelableData", entry.parcelableDataClassName ?: "<null>")
+      LogFieldRow(
+        "Accessible URI",
+        entry.accessibleUriFound ?: "None exposed in event or inspected nodes",
+      )
 
-      if (entry.childTexts.isNotEmpty()) {
-        LogFieldRow("Child texts", entry.childTexts.joinToString(" | "))
+      if (entry.sourceNode != null) {
+        NodeSection(title = "Source Node", nodes = listOf(entry.sourceNode))
+      } else {
+        LogFieldRow("Source node", "NULL (event.source was null)")
       }
 
-      if (!entry.sourceAvailable && entry.eventTextFallback != null) {
-        LogFieldRow("Event text", entry.eventTextFallback)
+      if (entry.parentChain.isNotEmpty()) {
+        NodeSection(
+          title = "Parent Chain (${entry.parentChain.size}, max depth ${AccessibilityNodeInspector.MAX_TRAVERSAL_DEPTH})",
+          nodes = entry.parentChain,
+        )
       }
-      if (!entry.sourceAvailable && entry.eventClassNameFallback != null) {
-        LogFieldRow("Event class", entry.eventClassNameFallback)
+
+      if (entry.childNodes.isNotEmpty()) {
+        NodeSection(
+          title = "Nearby Child Nodes (${entry.childNodes.size}, max depth ${AccessibilityNodeInspector.MAX_TRAVERSAL_DEPTH})",
+          nodes = entry.childNodes,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun NodeSection(title: String, nodes: List<InspectedNodeInfo>) {
+  Spacer(modifier = Modifier.height(2.dp))
+  Text(
+    text = title,
+    style = MaterialTheme.typography.labelLarge,
+    fontWeight = FontWeight.SemiBold,
+    color = MaterialTheme.colorScheme.secondary,
+  )
+  nodes.forEach { node ->
+    Surface(
+      color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+      shape = MaterialTheme.shapes.small,
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Text(
+          text = "${node.role} · depth=${node.depth}",
+          style = MaterialTheme.typography.labelMedium,
+          fontFamily = FontFamily.Monospace,
+          fontWeight = FontWeight.Bold,
+        )
+        LogFieldRow("Class name", node.className ?: "<null>")
+        LogFieldRow("Text", node.text ?: "<null>")
+        LogFieldRow("Content desc", node.contentDescription ?: "<null>")
+        LogFieldRow("View ID", node.viewIdResourceName ?: "<null>")
+        LogFieldRow("Clickable", node.isClickable.toString())
+        LogFieldRow(
+          "Actions",
+          if (node.actions.isEmpty()) "<none>" else node.actions.joinToString(", "),
+        )
+        LogFieldRow("Bounds", node.boundsInScreen)
       }
     }
   }
@@ -394,14 +443,14 @@ private fun LogFieldRow(label: String, value: String) {
   ) {
     Text(
       text = "$label:",
-      modifier = Modifier.weight(0.36f),
+      modifier = Modifier.weight(0.34f),
       style = MaterialTheme.typography.bodySmall,
       fontWeight = FontWeight.SemiBold,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
     Text(
       text = value,
-      modifier = Modifier.weight(0.64f),
+      modifier = Modifier.weight(0.66f),
       style = MaterialTheme.typography.bodySmall,
       fontFamily = FontFamily.Monospace,
     )
@@ -417,21 +466,28 @@ fun WhatsAppInspectorPreview() {
         CapturedClickLog(
           id = 1L,
           timestampMs = 0L,
-          formattedTime = "11:34:05.123",
+          formattedTime = "13:12:05.123",
           eventType = 1,
           eventTypeLabel = "TYPE_VIEW_CLICKED",
-          packageName = "com.whatsapp",
-          sourceAvailable = true,
-          nodeText = "invoice_2026.pdf",
-          contentDescription = null,
-          className = "android.widget.RelativeLayout",
-          viewIdResourceName = "com.whatsapp:id/document_content",
-          isClickable = true,
-          isLongClickable = true,
-          eventTextFallback = null,
-          eventContentDescriptionFallback = null,
-          eventClassNameFallback = "android.widget.RelativeLayout",
-          childTexts = listOf("invoice_2026.pdf", "184 KB · PDF"),
+          packageName = "com.whatsapp.w4b",
+          detectedPdfName = "Tous_les_series_en-US.pdf",
+          eventTextList = listOf("Tous_les_series_en-US.pdf, 8 pages, 2.2 MB, PDF."),
+          parcelableDataClassName = null,
+          accessibleUriFound = null,
+          sourceNode =
+            InspectedNodeInfo(
+              role = "SOURCE",
+              depth = 0,
+              className = "android.widget.Button",
+              text = null,
+              contentDescription = null,
+              viewIdResourceName = "com.whatsapp.w4b:id/content",
+              isClickable = true,
+              actions = listOf("ACTION_CLICK", "ACTION_LONG_CLICK"),
+              boundsInScreen = "[48, 620 - 672, 790] (624x170)",
+            ),
+          parentChain = emptyList(),
+          childNodes = emptyList(),
         )
     )
   }

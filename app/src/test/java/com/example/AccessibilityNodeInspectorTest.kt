@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
@@ -49,32 +50,42 @@ class AccessibilityNodeInspectorTest {
   }
 
   @Test
-  fun `inspect handles null source safely and preserves event metadata`() {
-    val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_LONG_CLICKED).apply {
+  fun `ignores non-PDF clicks to avoid logging unrelated chat messages or phone numbers`() {
+    val nonPdfEvent = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_CLICKED).apply {
       packageName = "com.whatsapp.w4b"
-      className = "android.widget.RelativeLayout"
-      text.add("document.pdf")
-      contentDescription = "Document attachment"
+      text.add("+1 555 019 2834 - Hey, see you tomorrow!")
+    }
+
+    val captured = AccessibilityNodeInspector.inspect(nonPdfEvent, nowMs = 1_700_000_000_000L)
+    assertNull(captured)
+  }
+
+  @Test
+  fun `inspect captures PDF click with event text list and parcelableData class name`() {
+    val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_CLICKED).apply {
+      packageName = "com.whatsapp.w4b"
+      className = "android.widget.Button"
+      text.add("Tous_les_series_en-US.pdf, 8 pages, 2.2 MB, PDF.")
+      parcelableData = Intent("com.whatsapp.w4b.ACTION_TEST")
     }
 
     val captured = AccessibilityNodeInspector.inspect(event, nowMs = 1_700_000_000_000L)
     assertNotNull(captured)
     captured!!
-    assertEquals("TYPE_VIEW_LONG_CLICKED", captured.eventTypeLabel)
+    assertEquals("TYPE_VIEW_CLICKED", captured.eventTypeLabel)
     assertEquals("com.whatsapp.w4b", captured.packageName)
-    assertFalse(captured.sourceAvailable)
-    assertNull(captured.nodeText)
-    assertEquals("document.pdf", captured.eventTextFallback)
-    assertEquals("Document attachment", captured.eventContentDescriptionFallback)
+    assertEquals("Tous_les_series_en-US.pdf", captured.detectedPdfName)
+    assertEquals(
+      listOf("Tous_les_series_en-US.pdf, 8 pages, 2.2 MB, PDF."),
+      captured.eventTextList,
+    )
+    assertEquals("android.content.Intent", captured.parcelableDataClassName)
+    assertNull(captured.accessibleUriFound)
 
     val formatted = AccessibilityNodeInspector.formatLogBlock(captured)
-    assertTrue(formatted.contains("Event type          : TYPE_VIEW_LONG_CLICKED"))
-    assertTrue(formatted.contains("Package name        : com.whatsapp.w4b"))
-    assertTrue(formatted.contains("Node text           : <null>"))
-    assertTrue(formatted.contains("Content description : <null>"))
-    assertTrue(formatted.contains("Class name          : <null>"))
-    assertTrue(formatted.contains("View ID             : <null>"))
-    assertTrue(formatted.contains("Clickable status    : <unknown>"))
+    assertTrue(formatted.contains("Detected PDF filename : Tous_les_series_en-US.pdf"))
+    assertTrue(formatted.contains("parcelableData class  : android.content.Intent"))
+    assertTrue(formatted.contains("None exposed in event or inspected nodes"))
   }
 
   @Test
@@ -82,7 +93,7 @@ class AccessibilityNodeInspectorTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     AccessibilityLogStore.clear(context)
 
-    val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_CLICKED).apply {
+    val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_VIEW_LONG_CLICKED).apply {
       packageName = "com.whatsapp.w4b"
       text.add("invoice.pdf")
     }
@@ -93,6 +104,7 @@ class AccessibilityNodeInspectorTest {
     val loaded = AccessibilityLogStore.logs.value
     assertEquals(1, loaded.size)
     assertEquals("com.whatsapp.w4b", loaded.first().packageName)
-    assertEquals("invoice.pdf", loaded.first().eventTextFallback)
+    assertEquals("invoice.pdf", loaded.first().detectedPdfName)
+    assertEquals(listOf("invoice.pdf"), loaded.first().eventTextList)
   }
 }

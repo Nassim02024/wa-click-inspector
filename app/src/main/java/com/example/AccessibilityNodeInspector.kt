@@ -1,5 +1,7 @@
 package com.example
 
+import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -8,6 +10,18 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
+data class InspectedNodeInfo(
+  val role: String,
+  val depth: Int,
+  val className: String?,
+  val text: String?,
+  val contentDescription: String?,
+  val viewIdResourceName: String?,
+  val isClickable: Boolean,
+  val actions: List<String>,
+  val boundsInScreen: String,
+)
+
 data class CapturedClickLog(
   val id: Long,
   val timestampMs: Long,
@@ -15,17 +29,13 @@ data class CapturedClickLog(
   val eventType: Int,
   val eventTypeLabel: String,
   val packageName: String,
-  val sourceAvailable: Boolean,
-  val nodeText: String?,
-  val contentDescription: String?,
-  val className: String?,
-  val viewIdResourceName: String?,
-  val isClickable: Boolean?,
-  val isLongClickable: Boolean?,
-  val eventTextFallback: String?,
-  val eventContentDescriptionFallback: String?,
-  val eventClassNameFallback: String?,
-  val childTexts: List<String>,
+  val detectedPdfName: String,
+  val eventTextList: List<String>,
+  val parcelableDataClassName: String?,
+  val accessibleUriFound: String?,
+  val sourceNode: InspectedNodeInfo?,
+  val parentChain: List<InspectedNodeInfo>,
+  val childNodes: List<InspectedNodeInfo>,
 )
 
 object AccessibilityNodeInspector {
@@ -33,8 +43,10 @@ object AccessibilityNodeInspector {
   const val WHATSAPP_PACKAGE = "com.whatsapp"
   const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
   val SUPPORTED_WHATSAPP_PACKAGES = setOf(WHATSAPP_PACKAGE, WHATSAPP_BUSINESS_PACKAGE)
-  private const val MAX_DESCENDANT_DEPTH = 3
-  private const val MAX_DESCENDANT_NODES = 24
+
+  const val MAX_TRAVERSAL_DEPTH = 5
+  private const val MAX_CHILD_NODES = 40
+  private val PDF_FILENAME_REGEX = Regex("""[^,;\n\r]+\.pdf""", RegexOption.IGNORE_CASE)
   private val idGenerator = AtomicLong(System.currentTimeMillis() * 1000L)
 
   fun isSupportedEvent(event: AccessibilityEvent?): Boolean {
@@ -52,18 +64,33 @@ object AccessibilityNodeInspector {
       else -> "EVENT_TYPE_$eventType"
     }
 
+  fun extractPdfFilename(candidate: CharSequence?): String? {
+    val raw = candidate?.toString()?.trim() ?: return null
+    if (raw.isEmpty()) return null
+    val match = PDF_FILENAME_REGEX.find(raw) ?: return null
+    return match.value.trim().takeIf { it.isNotEmpty() }
+  }
+
   fun inspect(event: AccessibilityEvent, nowMs: Long = System.currentTimeMillis()): CapturedClickLog? {
     if (!isSupportedEvent(event)) return null
 
     val eventPackage = event.packageName?.toString().orEmpty()
     val rawEventText: List<CharSequence>? = event.text
-    val eventText =
+    val eventTextList =
       rawEventText
-        ?.mapNotNull { it.toString().takeIf(String::isNotBlank) }
-        ?.takeIf { it.isNotEmpty() }
-        ?.joinToString(" | ")
-    val eventContentDesc = event.contentDescription?.toString()?.takeIf(String::isNotBlank)
-    val eventClass = event.className?.toString()?.takeIf(String::isNotBlank)
+        ?.mapNotNull { it.toString().trim().takeIf(String::isNotEmpty) }
+        .orEmpty()
+    val eventContentDesc = event.contentDescription?.toString()?.trim()?.takeIf(String::isNotEmpty)
+
+    @Suppress("DEPRECATION")
+    val parcelable = event.parcelableData
+    val parcelableDataClassName = parcelable?.javaClass?.name
+    val accessibleUriFound =
+      if (parcelable is Uri && (parcelable.scheme == "content" || parcelable.scheme == "file")) {
+        parcelable.toString()
+      } else {
+        null
+      }
 
     val source: AccessibilityNodeInfo? =
       try {
@@ -73,74 +100,88 @@ object AccessibilityNodeInspector {
       }
 
     return try {
-      if (source != null) {
-        val childTexts = collectDescendantTexts(source)
-        CapturedClickLog(
-          id = idGenerator.incrementAndGet(),
-          timestampMs = nowMs,
-          formattedTime = formatTimestamp(nowMs),
-          eventType = event.eventType,
-          eventTypeLabel = eventTypeToLabel(event.eventType),
-          packageName = source.packageName?.toString() ?: eventPackage,
-          sourceAvailable = true,
-          nodeText = source.text?.toString(),
-          contentDescription = source.contentDescription?.toString(),
-          className = source.className?.toString(),
-          viewIdResourceName = source.viewIdResourceName,
-          isClickable = source.isClickable,
-          isLongClickable = source.isLongClickable,
-          eventTextFallback = eventText,
-          eventContentDescriptionFallback = eventContentDesc,
-          eventClassNameFallback = eventClass,
-          childTexts = childTexts,
-        )
-      } else {
-        CapturedClickLog(
-          id = idGenerator.incrementAndGet(),
-          timestampMs = nowMs,
-          formattedTime = formatTimestamp(nowMs),
-          eventType = event.eventType,
-          eventTypeLabel = eventTypeToLabel(event.eventType),
-          packageName = eventPackage,
-          sourceAvailable = false,
-          nodeText = null,
-          contentDescription = null,
-          className = null,
-          viewIdResourceName = null,
-          isClickable = null,
-          isLongClickable = null,
-          eventTextFallback = eventText,
-          eventContentDescriptionFallback = eventContentDesc,
-          eventClassNameFallback = eventClass,
-          childTexts = emptyList(),
-        )
+      val childNodes = if (source != null) collectNearbyChildren(source) else emptyList()
+
+      val detectedPdfName =
+        eventTextList.firstNotNullOfOrNull(::extractPdfFilename)
+          ?: extractPdfFilename(eventContentDesc)
+          ?: extractPdfFilename(source?.text)
+          ?: extractPdfFilename(source?.contentDescription)
+          ?: childNodes.firstNotNullOfOrNull { child ->
+            extractPdfFilename(child.text) ?: extractPdfFilename(child.contentDescription)
+          }
+
+      // Requirement 2 & 5: Only inspect and log events containing a PDF filename;
+      // ignore unrelated chat messages, phone numbers, or personal UI clicks.
+      if (detectedPdfName == null) {
+        return null
       }
+
+      val sourceNode = source?.let { extractNodeInfo(it, role = "SOURCE", depth = 0) }
+      val parentChain = if (source != null) collectParentChain(source) else emptyList()
+
+      CapturedClickLog(
+        id = idGenerator.incrementAndGet(),
+        timestampMs = nowMs,
+        formattedTime = formatTimestamp(nowMs),
+        eventType = event.eventType,
+        eventTypeLabel = eventTypeToLabel(event.eventType),
+        packageName = source?.packageName?.toString() ?: eventPackage,
+        detectedPdfName = detectedPdfName,
+        eventTextList = eventTextList,
+        parcelableDataClassName = parcelableDataClassName,
+        accessibleUriFound = accessibleUriFound,
+        sourceNode = sourceNode,
+        parentChain = parentChain,
+        childNodes = childNodes,
+      )
     } finally {
       safeRecycle(source)
     }
   }
 
-  private fun collectDescendantTexts(root: AccessibilityNodeInfo): List<String> {
-    val results = mutableListOf<String>()
-    var visitedCount = 0
+  private fun collectParentChain(source: AccessibilityNodeInfo): List<InspectedNodeInfo> {
+    val parents = mutableListOf<InspectedNodeInfo>()
+    var current: AccessibilityNodeInfo? = source.parent
+    var depth = 1
+
+    while (current != null && depth <= MAX_TRAVERSAL_DEPTH) {
+      val info = extractNodeInfo(current, role = "PARENT_$depth", depth = depth)
+      parents.add(info)
+
+      val cls = current.className?.toString().orEmpty()
+      val isScrollContainer =
+        cls.contains("RecyclerView", ignoreCase = true) ||
+          cls.contains("ListView", ignoreCase = true)
+
+      // Stop climbing at the chat list container so we never reach unrelated toolbar/contact headers.
+      val next = if (!isScrollContainer && depth < MAX_TRAVERSAL_DEPTH) current.parent else null
+      safeRecycle(current)
+      current = next
+      depth++
+    }
+
+    return parents
+  }
+
+  private fun collectNearbyChildren(source: AccessibilityNodeInfo): List<InspectedNodeInfo> {
+    val children = mutableListOf<InspectedNodeInfo>()
 
     fun traverse(node: AccessibilityNodeInfo, depth: Int) {
-      if (depth > MAX_DESCENDANT_DEPTH || visitedCount >= MAX_DESCENDANT_NODES) return
-      val childCount = node.childCount
-      for (i in 0 until childCount) {
-        if (visitedCount >= MAX_DESCENDANT_NODES) break
+      if (depth > MAX_TRAVERSAL_DEPTH || children.size >= MAX_CHILD_NODES) return
+      val count = node.childCount
+      for (i in 0 until count) {
+        if (children.size >= MAX_CHILD_NODES) break
         val child = node.getChild(i) ?: continue
-        visitedCount++
         try {
-          val text = child.text?.toString()?.trim()
-          if (!text.isNullOrEmpty() && !results.contains(text)) {
-            results.add(text)
-          }
-          val desc = child.contentDescription?.toString()?.trim()
-          if (!desc.isNullOrEmpty() && !results.contains(desc)) {
-            results.add("[desc] $desc")
-          }
-          if (depth < MAX_DESCENDANT_DEPTH) {
+          children.add(
+            extractNodeInfo(
+              node = child,
+              role = "CHILD_D${depth}_$i",
+              depth = depth,
+            )
+          )
+          if (depth < MAX_TRAVERSAL_DEPTH) {
             traverse(child, depth + 1)
           }
         } finally {
@@ -149,8 +190,74 @@ object AccessibilityNodeInspector {
       }
     }
 
-    traverse(root, 1)
-    return results
+    traverse(source, 1)
+    return children
+  }
+
+  private fun extractNodeInfo(
+    node: AccessibilityNodeInfo,
+    role: String,
+    depth: Int,
+  ): InspectedNodeInfo {
+    val rect = Rect()
+    node.getBoundsInScreen(rect)
+    val boundsText =
+      "[${rect.left}, ${rect.top} - ${rect.right}, ${rect.bottom}] (${rect.width()}x${rect.height()})"
+
+    val actionsList =
+      node.actionList
+        ?.map(::formatAction)
+        .orEmpty()
+
+    return InspectedNodeInfo(
+      role = role,
+      depth = depth,
+      className = node.className?.toString(),
+      text = node.text?.toString(),
+      contentDescription = node.contentDescription?.toString(),
+      viewIdResourceName = node.viewIdResourceName,
+      isClickable = node.isClickable,
+      actions = actionsList,
+      boundsInScreen = boundsText,
+    )
+  }
+
+  private fun formatAction(action: AccessibilityNodeInfo.AccessibilityAction): String {
+    val name =
+      when (action.id) {
+        AccessibilityNodeInfo.ACTION_FOCUS -> "ACTION_FOCUS"
+        AccessibilityNodeInfo.ACTION_CLEAR_FOCUS -> "ACTION_CLEAR_FOCUS"
+        AccessibilityNodeInfo.ACTION_SELECT -> "ACTION_SELECT"
+        AccessibilityNodeInfo.ACTION_CLEAR_SELECTION -> "ACTION_CLEAR_SELECTION"
+        AccessibilityNodeInfo.ACTION_CLICK -> "ACTION_CLICK"
+        AccessibilityNodeInfo.ACTION_LONG_CLICK -> "ACTION_LONG_CLICK"
+        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> "ACTION_ACCESSIBILITY_FOCUS"
+        AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> "ACTION_CLEAR_ACCESSIBILITY_FOCUS"
+        AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY -> "ACTION_NEXT_AT_MOVEMENT_GRANULARITY"
+        AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY -> "ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY"
+        AccessibilityNodeInfo.ACTION_NEXT_HTML_ELEMENT -> "ACTION_NEXT_HTML_ELEMENT"
+        AccessibilityNodeInfo.ACTION_PREVIOUS_HTML_ELEMENT -> "ACTION_PREVIOUS_HTML_ELEMENT"
+        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> "ACTION_SCROLL_FORWARD"
+        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> "ACTION_SCROLL_BACKWARD"
+        AccessibilityNodeInfo.ACTION_COPY -> "ACTION_COPY"
+        AccessibilityNodeInfo.ACTION_PASTE -> "ACTION_PASTE"
+        AccessibilityNodeInfo.ACTION_CUT -> "ACTION_CUT"
+        AccessibilityNodeInfo.ACTION_SET_SELECTION -> "ACTION_SET_SELECTION"
+        AccessibilityNodeInfo.ACTION_EXPAND -> "ACTION_EXPAND"
+        AccessibilityNodeInfo.ACTION_COLLAPSE -> "ACTION_COLLAPSE"
+        AccessibilityNodeInfo.ACTION_DISMISS -> "ACTION_DISMISS"
+        AccessibilityNodeInfo.ACTION_SET_TEXT -> "ACTION_SET_TEXT"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id -> "ACTION_SHOW_ON_SCREEN"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_TO_POSITION.id -> "ACTION_SCROLL_TO_POSITION"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> "ACTION_SCROLL_UP"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> "ACTION_SCROLL_LEFT"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> "ACTION_SCROLL_DOWN"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> "ACTION_SCROLL_RIGHT"
+        AccessibilityNodeInfo.AccessibilityAction.ACTION_CONTEXT_CLICK.id -> "ACTION_CONTEXT_CLICK"
+        else -> "ACTION_${action.id}"
+      }
+    val label = action.label?.toString()?.takeIf { it.isNotBlank() }
+    return if (label != null) "$name (label=\"$label\")" else name
   }
 
   @Suppress("DEPRECATION")
@@ -167,27 +274,51 @@ object AccessibilityNodeInspector {
 
   fun formatLogBlock(entry: CapturedClickLog): String {
     val sb = StringBuilder()
-    sb.appendLine("==================== WHATSAPP CLICK EVENT ====================")
-    sb.appendLine("Time                : ${entry.formattedTime}")
-    sb.appendLine("Event type          : ${entry.eventTypeLabel} (${entry.eventType})")
-    sb.appendLine("Package name        : ${entry.packageName}")
-    sb.appendLine("Source node         : ${if (entry.sourceAvailable) "present" else "NULL (event.source was null)"}")
-    sb.appendLine("Node text           : ${entry.nodeText ?: "<null>"}")
-    sb.appendLine("Content description : ${entry.contentDescription ?: "<null>"}")
-    sb.appendLine("Class name          : ${entry.className ?: "<null>"}")
-    sb.appendLine("View ID             : ${entry.viewIdResourceName ?: "<null>"}")
-    sb.appendLine("Clickable status    : ${entry.isClickable?.toString() ?: "<unknown>"}")
-    sb.appendLine("Long-clickable      : ${entry.isLongClickable?.toString() ?: "<unknown>"}")
-    if (entry.childTexts.isNotEmpty()) {
-      sb.appendLine("Child node texts    : ${entry.childTexts.joinToString(" | ")}")
+    sb.appendLine("==================== WHATSAPP PDF CLICK EVENT ====================")
+    sb.appendLine("Time                  : ${entry.formattedTime}")
+    sb.appendLine("Event type            : ${entry.eventTypeLabel} (${entry.eventType})")
+    sb.appendLine("Package name          : ${entry.packageName}")
+    sb.appendLine("Detected PDF filename : ${entry.detectedPdfName}")
+    sb.appendLine(
+      "Event text list       : ${if (entry.eventTextList.isEmpty()) "<empty>" else entry.eventTextList.joinToString(" | ")}",
+    )
+    sb.appendLine("parcelableData class  : ${entry.parcelableDataClassName ?: "<null>"}")
+    sb.appendLine(
+      "Accessible URI        : ${entry.accessibleUriFound ?: "None exposed in event or inspected nodes"}",
+    )
+
+    if (entry.sourceNode != null) {
+      sb.appendLine("--- SOURCE NODE ---")
+      appendNodeBlock(sb, entry.sourceNode)
+    } else {
+      sb.appendLine("--- SOURCE NODE: <null> ---")
     }
-    if (!entry.sourceAvailable || (entry.nodeText == null && entry.eventTextFallback != null)) {
-      sb.appendLine("Event fallback text : ${entry.eventTextFallback ?: "<null>"}")
-      sb.appendLine("Event fallback desc : ${entry.eventContentDescriptionFallback ?: "<null>"}")
-      sb.appendLine("Event fallback class: ${entry.eventClassNameFallback ?: "<null>"}")
+
+    if (entry.parentChain.isNotEmpty()) {
+      sb.appendLine("--- PARENT CHAIN (max depth $MAX_TRAVERSAL_DEPTH) ---")
+      entry.parentChain.forEach { parent -> appendNodeBlock(sb, parent) }
     }
-    sb.append("==============================================================")
+
+    if (entry.childNodes.isNotEmpty()) {
+      sb.appendLine("--- NEARBY CHILD NODES (max depth $MAX_TRAVERSAL_DEPTH) ---")
+      entry.childNodes.forEach { child -> appendNodeBlock(sb, child) }
+    }
+
+    sb.append("==================================================================")
     return sb.toString()
+  }
+
+  private fun appendNodeBlock(sb: StringBuilder, node: InspectedNodeInfo) {
+    sb.appendLine("[${node.role}] (depth=${node.depth})")
+    sb.appendLine("  Class name          : ${node.className ?: "<null>"}")
+    sb.appendLine("  Text                : ${node.text ?: "<null>"}")
+    sb.appendLine("  Content description : ${node.contentDescription ?: "<null>"}")
+    sb.appendLine("  View ID             : ${node.viewIdResourceName ?: "<null>"}")
+    sb.appendLine("  Clickable status    : ${node.isClickable}")
+    sb.appendLine(
+      "  Actions             : ${if (node.actions.isEmpty()) "<none>" else node.actions.joinToString(", ")}",
+    )
+    sb.appendLine("  Bounds on screen    : ${node.boundsInScreen}")
   }
 
   private fun formatTimestamp(timestampMs: Long): String {
