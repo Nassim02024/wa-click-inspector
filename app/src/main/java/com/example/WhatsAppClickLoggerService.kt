@@ -19,7 +19,7 @@ class WhatsAppClickLoggerService : AccessibilityService() {
       serviceInfo?.apply {
         eventTypes =
           AccessibilityEvent.TYPE_VIEW_CLICKED or AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
-        packageNames = arrayOf(AccessibilityNodeInspector.WHATSAPP_PACKAGE)
+        packageNames = AccessibilityNodeInspector.SUPPORTED_WHATSAPP_PACKAGES.toTypedArray()
         feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
         flags =
           flags or
@@ -36,15 +36,15 @@ class WhatsAppClickLoggerService : AccessibilityService() {
     Log.i(TAG, deviceInfo)
     Log.i(
       TAG,
-      "Listening strictly for TYPE_VIEW_CLICKED & TYPE_VIEW_LONG_CLICKED from ${AccessibilityNodeInspector.WHATSAPP_PACKAGE}"
+      "Listening strictly for TYPE_VIEW_CLICKED & TYPE_VIEW_LONG_CLICKED from ${AccessibilityNodeInspector.SUPPORTED_WHATSAPP_PACKAGES.joinToString()}"
     )
-    AccessibilityLogStore.setServiceConnected(true, deviceInfo)
+    AccessibilityLogStore.setServiceConnected(true, deviceInfo, applicationContext)
   }
 
   override fun onAccessibilityEvent(event: AccessibilityEvent?) {
     if (event == null) return
 
-    // Defensive check: ignore anything not from com.whatsapp or not click/long-click.
+    // Defensive check: ignore anything not from WhatsApp / WhatsApp Business or not click/long-click.
     if (!AccessibilityNodeInspector.isSupportedEvent(event)) {
       return
     }
@@ -58,7 +58,7 @@ class WhatsAppClickLoggerService : AccessibilityService() {
         )
       }
       Log.d(TAG, "\n${AccessibilityNodeInspector.formatLogBlock(captured)}")
-      AccessibilityLogStore.addLog(captured)
+      AccessibilityLogStore.addLog(captured, applicationContext)
     } catch (e: Exception) {
       Log.e(TAG, "Failed to inspect AccessibilityNodeInfo for WhatsApp event", e)
     }
@@ -66,12 +66,12 @@ class WhatsAppClickLoggerService : AccessibilityService() {
 
   override fun onInterrupt() {
     Log.w(TAG, "AccessibilityService interrupted by system")
-    AccessibilityLogStore.setServiceConnected(false, "Service interrupted by system")
+    AccessibilityLogStore.setServiceConnected(false, "Service interrupted by system", applicationContext)
   }
 
   override fun onDestroy() {
     Log.i(TAG, "AccessibilityService destroyed")
-    AccessibilityLogStore.setServiceConnected(false, "Service stopped / destroyed")
+    AccessibilityLogStore.setServiceConnected(false, "Service stopped / destroyed", applicationContext)
     super.onDestroy()
   }
 }

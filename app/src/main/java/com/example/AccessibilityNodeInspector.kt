@@ -31,14 +31,16 @@ data class CapturedClickLog(
 object AccessibilityNodeInspector {
 
   const val WHATSAPP_PACKAGE = "com.whatsapp"
+  const val WHATSAPP_BUSINESS_PACKAGE = "com.whatsapp.w4b"
+  val SUPPORTED_WHATSAPP_PACKAGES = setOf(WHATSAPP_PACKAGE, WHATSAPP_BUSINESS_PACKAGE)
   private const val MAX_DESCENDANT_DEPTH = 3
   private const val MAX_DESCENDANT_NODES = 24
-  private val idGenerator = AtomicLong(0L)
+  private val idGenerator = AtomicLong(System.currentTimeMillis() * 1000L)
 
   fun isSupportedEvent(event: AccessibilityEvent?): Boolean {
     if (event == null) return false
     val pkg = event.packageName?.toString() ?: return false
-    if (pkg != WHATSAPP_PACKAGE) return false
+    if (pkg !in SUPPORTED_WHATSAPP_PACKAGES) return false
     return event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED ||
       event.eventType == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED
   }

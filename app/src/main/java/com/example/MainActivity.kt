@@ -82,9 +82,11 @@ fun WhatsAppInspectorScreen() {
   val lastSystemEvent by AccessibilityLogStore.lastSystemEvent.collectAsState()
 
   DisposableEffect(lifecycleOwner, context) {
+    AccessibilityLogStore.init(context)
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
         isEnabledInSettings = AccessibilityStatusHelper.isServiceEnabled(context)
+        AccessibilityLogStore.reloadFromDisk(context)
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -151,7 +153,7 @@ fun WhatsAppInspectorScreen() {
             }
             TextButton(
               enabled = logs.isNotEmpty(),
-              onClick = { AccessibilityLogStore.clear() },
+              onClick = { AccessibilityLogStore.clear(context) },
             ) {
               Text("Clear")
             }
@@ -164,7 +166,7 @@ fun WhatsAppInspectorScreen() {
           EmptyLogsCard()
         }
       } else {
-        items(items = logs, key = { it.id }) { entry ->
+        items(items = logs, key = { "${it.timestampMs}_${it.id}" }) { entry ->
           CapturedLogCard(entry = entry)
         }
       }
@@ -218,7 +220,7 @@ private fun ServiceStatusCard(
 
       Text(
         text =
-          "Service connection: ${if (isServiceBound) "Connected (listening to com.whatsapp)" else "Not currently bound"}",
+          "Service connection: ${if (isServiceBound) "Connected (WhatsApp & WhatsApp Business)" else "Not currently bound"}",
         style = MaterialTheme.typography.bodyMedium,
       )
 
@@ -280,7 +282,7 @@ private fun EnableInstructionsCard() {
         style = MaterialTheme.typography.bodyMedium,
       )
       Text(
-        text = "4. Open WhatsApp and click or long-press a PDF message, then return here or run:",
+        text = "4. Open WhatsApp or WhatsApp Business and click or long-press a PDF message, then return here or run:",
         style = MaterialTheme.typography.bodyMedium,
       )
       Surface(
@@ -324,7 +326,7 @@ private fun EmptyLogsCard() {
       )
       Text(
         text =
-          "Only TYPE_VIEW_CLICKED and TYPE_VIEW_LONG_CLICKED events from com.whatsapp are recorded.",
+          "Only TYPE_VIEW_CLICKED and TYPE_VIEW_LONG_CLICKED events from com.whatsapp and com.whatsapp.w4b are recorded.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )
