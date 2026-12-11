@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">WA Click Inspector</string>
+    <string name="accessibility_service_label">WA Click Inspector</string>
+    <string name="accessibility_service_description">Diagnostic AccessibilityService for Android 10 testing. Listens only to TYPE_VIEW_CLICKED and TYPE_VIEW_LONG_CLICKED events in WhatsApp (com.whatsapp) and logs AccessibilityNodeInfo fields. Does not access or capture PDF files or URIs.</string>
+</resources>

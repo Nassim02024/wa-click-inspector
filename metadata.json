@@ -1,0 +1,6 @@
+{
+  "name": "WA Click Inspector",
+  "description": "Minimal Android 10 AccessibilityService tester that logs AccessibilityNodeInfo metadata when clicking or long-clicking items in WhatsApp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
